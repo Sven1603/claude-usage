@@ -9,7 +9,9 @@ import ClaudeUsageCore
 final class UsageHistory: ObservableObject {
     static let shared = UsageHistory()
 
+    /// All readings, with pre-0.9 readings matched to their org (see `resolveLegacyOrgs`).
     @Published private(set) var samples: [UsageSample]
+    private var raw: [UsageSample]
     private var latest: [UsageSeriesKey: UsageSample]
     private let store: UsageHistoryStore
     private var loggedWriteError = false
@@ -23,19 +25,21 @@ final class UsageHistory: ObservableObject {
     private init() {
         store = UsageHistoryStore(fileURL: Self.fileURL)
         let loaded = store.loadAll()
-        samples = loaded
-        latest = latestSamplePerSeries(loaded)
+        let resolved = resolveLegacyOrgs(loaded)
+        raw = loaded
+        samples = resolved
+        latest = latestSamplePerSeries(resolved)
     }
 
     /// Called after every successful fetch of an account's limits.
-    func record(accountId: String, limits: [UsageLimit], now: Date) {
+    func record(accountId: String, orgUUID: String?, orgName: String?, limits: [UsageLimit], now: Date) {
         var fresh: [UsageSample] = []
         var seen = Set<UsageSeriesKey>()
         for l in limits {
             let sample = UsageSample(
                 accountId: accountId, kind: l.kind, label: l.label, percent: l.percent,
                 resetsAt: l.secondsToReset > 0 ? now.addingTimeInterval(TimeInterval(l.secondsToReset)) : nil,
-                at: now)
+                at: now, orgUUID: orgUUID, orgName: orgName)
             guard seen.insert(sample.seriesKey).inserted,
                   shouldRecord(previous: latest[sample.seriesKey], current: sample) else { continue }
             fresh.append(sample)
@@ -51,6 +55,7 @@ final class UsageHistory: ObservableObject {
             }
         }
         for s in fresh { latest[s.seriesKey] = s }
-        samples.append(contentsOf: fresh)
+        raw.append(contentsOf: fresh)
+        samples = resolveLegacyOrgs(raw)
     }
 }

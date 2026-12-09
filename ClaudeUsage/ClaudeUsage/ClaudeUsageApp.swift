@@ -45,7 +45,7 @@ struct ClaudeUsageApp: App {
         .windowStyle(.hiddenTitleBar)   // merge the title bar into the icon toolbar
 
         Window("Usage History", id: "history") {
-            HistoryView(history: UsageHistory.shared)
+            HistoryView(history: UsageHistory.shared, model: model)
         }
         .defaultSize(width: 640, height: 460)
     }
