@@ -199,7 +199,7 @@ final class AccountMonitor: ObservableObject, Identifiable {
             let r = try await client.resolve(sessionKey: key, pinnedOrg: cachedOrg, now: Date())
             guard gen == generation else { return }   // workspace changed mid-flight
             if r.limits != lastLimits { lastLimits = r.limits }
-            UsageHistory.shared.record(accountId: accountId, limits: r.limits, now: Date())
+            let fetchedAt = Date()
             if r.headline.kind != headlineKind || r.headline.label != headlineLabel {
                 // A different limit is now the headline (plan change, or another
                 // weekly limit became most-used): re-arm threshold alerts, and
@@ -221,6 +221,10 @@ final class AccountMonitor: ObservableObject, Identifiable {
             } else {
                 let name = await resolvedName(for: r.org.uuid, sessionKey: key)
                 if gen == generation { lastOrgName = name }
+            }
+            if gen == generation {
+                UsageHistory.shared.record(accountId: accountId, orgUUID: r.org.uuid, orgName: lastOrgName,
+                                           limits: r.limits, now: fetchedAt)
             }
         } catch ClientError.auth {
             guard gen == generation else { return }

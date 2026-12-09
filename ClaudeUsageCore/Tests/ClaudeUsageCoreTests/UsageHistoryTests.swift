@@ -143,8 +143,54 @@ final class UsageHistoryTests: XCTestCase {
     func test_latestPerSeries() {
         let latest = latestSamplePerSeries([s(1, 10), s(2, 20), s(1, 5, label: "Weekly (all)"),
                                             s(3, 1, account: "b")])
-        XCTAssertEqual(latest[UsageSeriesKey(accountId: "a", label: "5-hour session")]?.percent, 20)
-        XCTAssertEqual(latest[UsageSeriesKey(accountId: "a", label: "Weekly (all)")]?.percent, 5)
+        XCTAssertEqual(latest[UsageSeriesKey(owner: "account:a", label: "5-hour session")]?.percent, 20)
+        XCTAssertEqual(latest[UsageSeriesKey(owner: "account:a", label: "Weekly (all)")]?.percent, 5)
         XCTAssertEqual(latest.count, 3)
+    }
+
+    // MARK: org identity
+
+    private func o(_ at: Double, _ pct: Int, account: String, org: String?, name: String? = nil,
+                   label: String = "Weekly (all)") -> UsageSample {
+        UsageSample(accountId: account, kind: "weekly_all", label: label, percent: pct,
+                    resetsAt: nil, at: t(at), orgUUID: org, orgName: name)
+    }
+
+    func test_seriesKeyUsesOrgWhenKnown() {
+        // Two local accounts (or two machines) signed in to the same org share a series.
+        XCTAssertEqual(o(1, 5, account: "a", org: "O1").seriesKey,
+                       o(1, 5, account: "b", org: "O1").seriesKey)
+        XCTAssertEqual(o(1, 5, account: "a", org: nil).seriesKey.owner, "account:a")
+        XCTAssertEqual(o(1, 5, account: "a", org: "O1").seriesKey.owner, "org:O1")
+    }
+
+    func test_legacySamplesTakeTheOrgTheirAccountLaterReported() {
+        let samples = [o(1, 5, account: "a", org: nil), o(2, 6, account: "b", org: nil),
+                       o(3, 7, account: "a", org: "O1", name: "Acme"),
+                       o(4, 8, account: "a", org: "O2", name: "Later org")]
+        let resolved = resolveLegacyOrgs(samples)
+        XCTAssertEqual(resolved.map(\.orgUUID), ["O1", nil, "O1", "O2"])
+        XCTAssertEqual(resolved[0].orgName, "Acme")
+        XCTAssertEqual(resolved[0].percent, 5)                  // only identity is filled in
+    }
+
+    func test_oldJsonLinesWithoutOrgStillDecode() throws {
+        let line = #"{"accountId":"a","at":1767225600,"kind":"session","label":"5-hour session","percent":3}"#
+        let d = JSONDecoder(); d.dateDecodingStrategy = .secondsSince1970
+        let sample = try d.decode(UsageSample.self, from: Data(line.utf8))
+        XCTAssertNil(sample.orgUUID)
+        XCTAssertEqual(sample.percent, 3)
+    }
+
+    func test_ownersListsEveryOrgEverSeenWithLatestName() {
+        let owners = historyOwners([o(1, 5, account: "a", org: "O1", name: "Old name"),
+                                    o(2, 6, account: "b", org: "O2", name: "Beta"),
+                                    o(3, 7, account: "c", org: "O1", name: "New name"),
+                                    o(4, 1, account: "d", org: nil)])
+        XCTAssertEqual(owners.map(\.id), ["org:O1", "org:O2", "account:d"])
+        XCTAssertEqual(owners[0].orgName, "New name")
+        XCTAssertEqual(owners[0].accountIds, ["a", "c"])
+        XCTAssertEqual(owners[0].orgUUID, "O1")
+        XCTAssertNil(owners[2].orgUUID)
     }
 }

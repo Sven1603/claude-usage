@@ -3,11 +3,13 @@ import Charts
 import ClaudeUsageCore
 
 /// Bar chart of how much of a limit was used per day or week, per account.
+/// Accounts are identified by their claude.ai org, so history survives signing
+/// out and back in; signed-out accounts stay listed.
 struct HistoryView: View {
     @ObservedObject var history: UsageHistory
-    @ObservedObject private var store = AccountStore.shared
+    @ObservedObject var model: UsageModel
 
-    @State private var accountId: String?
+    @State private var ownerId: String?
     @State private var limitLabel: String?
     @State private var period: UsagePeriod = .day
     @State private var showTable = false
@@ -30,18 +32,38 @@ struct HistoryView: View {
         .padding(16)
         .frame(minWidth: 560, minHeight: 400)
         .onAppear(perform: fixSelection)
-        .onChange(of: accountId) { _ in fixSelection() }
+        .onChange(of: ownerId) { _ in fixSelection() }
         .onChange(of: history.samples.count) { _ in fixSelection() }
     }
 
     // MARK: Data
 
-    private var selectedAccount: String? { accountId ?? store.activeId ?? store.accounts.first?.id }
+    private var owners: [HistoryOwner] { historyOwners(history.samples) }
 
-    /// Limits this account has history for, session first, in first-seen order.
+    /// The monitor currently tracking an owner, if it is signed in here.
+    private func monitor(for owner: HistoryOwner) -> AccountMonitor? {
+        if let org = owner.orgUUID,
+           let m = model.monitors.first(where: { $0.trackedOrgUUID == org }) { return m }
+        return model.monitors.first { owner.accountIds.contains($0.accountId) && owner.orgUUID == nil }
+    }
+
+    private func name(for owner: HistoryOwner) -> String {
+        if let m = monitor(for: owner) { return m.label }
+        return (owner.orgName ?? "Unknown account") + " (signed out)"
+    }
+
+    /// The picked owner, else the one shown in the menu bar, else the first.
+    private var selectedOwner: String? {
+        if let id = ownerId, owners.contains(where: { $0.id == id }) { return id }
+        if let active = model.active,
+           let o = owners.first(where: { monitor(for: $0)?.accountId == active.accountId }) { return o.id }
+        return owners.first?.id
+    }
+
+    /// Limits this owner has history for, session first, in first-seen order.
     private var labels: [String] {
         var seen: [String] = []
-        for s in history.samples where s.accountId == selectedAccount && !seen.contains(s.label) {
+        for s in history.samples where s.owner == selectedOwner && !seen.contains(s.label) {
             seen.append(s.label)
         }
         return seen.sorted { ($0 == "5-hour session" ? 0 : 1) < ($1 == "5-hour session" ? 0 : 1) }
@@ -58,8 +80,8 @@ struct HistoryView: View {
     }
 
     private var buckets: [UsageBucket] {
-        guard let acct = selectedAccount, let label = selectedLabel else { return [] }
-        let key = UsageSeriesKey(accountId: acct, label: label)
+        guard let owner = selectedOwner, let label = selectedLabel else { return [] }
+        let key = UsageSeriesKey(owner: owner, label: label)
         let series = history.samples.filter { $0.seriesKey == key }
         return aggregateUsage(series, period: period, calendar: calendar, from: range.from, to: range.to)
     }
@@ -72,34 +94,42 @@ struct HistoryView: View {
     }
 
     private func fixSelection() {
-        if let id = accountId, !store.accounts.contains(where: { $0.id == id }) { accountId = nil }
+        if let id = ownerId, !owners.contains(where: { $0.id == id }) { ownerId = nil }
         if let l = limitLabel, !labels.contains(l) { limitLabel = nil }
     }
 
     // MARK: Pieces
 
     private var controls: some View {
-        HStack(spacing: 12) {
-            if store.accounts.count > 1 {
-                Picker("Account", selection: Binding(get: { selectedAccount ?? "" },
-                                                     set: { accountId = $0 })) {
-                    ForEach(store.accounts) { Text($0.label).tag($0.id) }
+        HStack(spacing: 10) {
+            if owners.count > 1 {
+                Picker("Account", selection: Binding(get: { selectedOwner ?? "" },
+                                                     set: { ownerId = $0 })) {
+                    ForEach(owners) { Text(name(for: $0)).tag($0.id) }
                 }
-                .fixedSize()
+                .labelsHidden()
+                .frame(maxWidth: 240)
+                .help("Account")
             }
             Picker("Limit", selection: Binding(get: { selectedLabel ?? "" },
                                                set: { limitLabel = $0 })) {
                 ForEach(labels, id: \.self) { Text($0).tag($0) }
             }
-            .fixedSize()
+            .labelsHidden()
+            .frame(maxWidth: 170)
             .disabled(labels.isEmpty)
-            Spacer()
-            Picker("", selection: $period) {
+            .help("Limit")
+            Spacer(minLength: 8)
+            Picker("Period", selection: $period) {
                 Text("Day").tag(UsagePeriod.day)
                 Text("Week").tag(UsagePeriod.week)
             }
-            .pickerStyle(.segmented).fixedSize()
-            Toggle("Table", isOn: $showTable).toggleStyle(.button)
+            .labelsHidden().pickerStyle(.segmented).fixedSize()
+            Picker("View", selection: $showTable) {
+                Image(systemName: "chart.bar").help("Chart").tag(false)
+                Image(systemName: "tablecells").help("Table").tag(true)
+            }
+            .labelsHidden().pickerStyle(.segmented).fixedSize()
         }
     }
 

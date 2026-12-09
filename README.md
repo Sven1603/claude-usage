@@ -74,6 +74,11 @@ per day or week, per account (hover a bar for details, or switch to a table).
 100% is one full limit window; usage across resets adds up, so a heavy day can
 pass 100%.
 
+History belongs to the claude.ai organization, not to the sign-in: signing out
+and back in continues the same history, and signed-out accounts stay listed
+(marked "signed out"). Usage is account-wide, so an account you mostly use on
+another machine is fully tracked as long as it is signed in here.
+
 History is recorded only while the app runs, and only from the version that
 added it onwards: claude.ai has no usage history to backfill from. Readings are
 stored locally, only when a value changes, in

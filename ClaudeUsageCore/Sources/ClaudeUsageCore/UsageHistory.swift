@@ -3,6 +3,7 @@ import Foundation
 /// One recorded reading of one limit for one account. Samples are only stored when
 /// something changed (see `shouldRecord`), so history stays small.
 public struct UsageSample: Codable, Equatable, Sendable {
+    /// The app's local id for the signed-in account that took the reading.
     public let accountId: String
     public let kind: String
     /// Display label; also tells scoped weekly limits (Sonnet / Opus) apart.
@@ -11,21 +12,77 @@ public struct UsageSample: Codable, Equatable, Sendable {
     /// When the window this reading belongs to resets; nil when the API gave none.
     public let resetsAt: Date?
     public let at: Date
+    /// The claude.ai organization the limits belong to. Stable across machines and
+    /// re-sign-ins, so history follows it. nil in readings recorded before 0.9.
+    public let orgUUID: String?
+    /// The org's name when recorded, so history stays labelled after sign-out.
+    public let orgName: String?
 
     public init(accountId: String, kind: String, label: String, percent: Int,
-                resetsAt: Date?, at: Date) {
+                resetsAt: Date?, at: Date, orgUUID: String? = nil, orgName: String? = nil) {
         self.accountId = accountId; self.kind = kind; self.label = label
         self.percent = percent; self.resetsAt = resetsAt; self.at = at
+        self.orgUUID = orgUUID; self.orgName = orgName
     }
 
-    public var seriesKey: UsageSeriesKey { UsageSeriesKey(accountId: accountId, label: label) }
+    /// Whose history this is: the org when known, else the local account.
+    public var owner: String { orgUUID.map { "org:" + $0 } ?? "account:" + accountId }
+    public var seriesKey: UsageSeriesKey { UsageSeriesKey(owner: owner, label: label) }
+
+    func withOrg(_ uuid: String?, name: String?) -> UsageSample {
+        UsageSample(accountId: accountId, kind: kind, label: label, percent: percent,
+                    resetsAt: resetsAt, at: at, orgUUID: uuid, orgName: name)
+    }
 }
 
-/// Identifies one line of history: one limit of one account.
+/// Identifies one line of history: one limit of one owner (see `UsageSample.owner`).
 public struct UsageSeriesKey: Hashable, Sendable {
-    public let accountId: String
+    public let owner: String
     public let label: String
-    public init(accountId: String, label: String) { self.accountId = accountId; self.label = label }
+    public init(owner: String, label: String) { self.owner = owner; self.label = label }
+}
+
+/// Readings recorded before history tracked orgs carry only the local account id.
+/// Give each the org its account first reported afterwards (its org at upgrade
+/// time), so old and new readings form one series. Unmatched ones stay as they are.
+public func resolveLegacyOrgs(_ samples: [UsageSample]) -> [UsageSample] {
+    var firstOrg: [String: (uuid: String, name: String?, at: Date)] = [:]
+    for s in samples {
+        guard let uuid = s.orgUUID else { continue }
+        if let known = firstOrg[s.accountId], known.at <= s.at { continue }
+        firstOrg[s.accountId] = (uuid, s.orgName, s.at)
+    }
+    return samples.map { s in
+        guard s.orgUUID == nil, let org = firstOrg[s.accountId] else { return s }
+        return s.withOrg(org.uuid, name: org.name)
+    }
+}
+
+/// Someone with history: an org, or a local account that never reported one.
+public struct HistoryOwner: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let orgUUID: String?
+    /// Latest recorded org name.
+    public let orgName: String?
+    /// Local account ids that recorded for it (on this machine).
+    public let accountIds: Set<String>
+}
+
+/// Every owner that has history, in order of first appearance.
+public func historyOwners(_ samples: [UsageSample]) -> [HistoryOwner] {
+    var order: [String] = []
+    var byId: [String: HistoryOwner] = [:]
+    var nameAt: [String: Date] = [:]
+    for s in samples {
+        let id = s.owner
+        let prev = byId[id]
+        if prev == nil { order.append(id) }
+        var name = prev?.orgName
+        if let n = s.orgName, s.at >= (nameAt[id] ?? .distantPast) { name = n; nameAt[id] = s.at }
+        byId[id] = HistoryOwner(id: id, orgUUID: s.orgUUID, orgName: name,
+                                accountIds: (prev?.accountIds ?? []).union([s.accountId]))
+    }
+    return order.compactMap { byId[$0] }
 }
 
 /// A reset time that moves forward by more than this is a new window. Smaller
