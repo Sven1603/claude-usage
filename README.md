@@ -67,6 +67,18 @@ It needs your browser's `sessionKey` cookie:
 - Dimmed bar — data is stale (no successful fetch in >3 min); check your network.
 - `Resetting…` — the session window just rolled over.
 
+## Usage history
+
+**History…** in the dropdown opens a bar chart of how much of each limit you used
+per day or week, per account (hover a bar for details, or switch to a table).
+100% is one full limit window; usage across resets adds up, so a heavy day can
+pass 100%.
+
+History is recorded only while the app runs, and only from the version that
+added it onwards: claude.ai has no usage history to backfill from. Readings are
+stored locally, only when a value changes, in
+`~/Library/Application Support/com.sven.claude-usage/history.jsonl`.
+
 ## Keep awake with lid closed
 
 Closing the lid normally ends any running Claude Code session. The dropdown has a

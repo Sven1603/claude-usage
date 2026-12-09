@@ -62,6 +62,9 @@ struct MenuBarView: View {
     private var footer: some View {
         HStack {
             Button("Settings…") { openSettings() }
+            if model.isSignedIn {
+                Button("History…") { open("history") }
+            }
             Spacer()
             Button("Quit") { NSApplication.shared.terminate(nil) }
         }
@@ -85,9 +88,11 @@ struct MenuBarView: View {
         .padding(16)
     }
 
-    private func openSettings() {
+    private func openSettings() { open("settings") }
+
+    private func open(_ windowId: String) {
         let popover = NSApp.keyWindow   // the menu-bar popover is key while it's open
-        openWindow(id: "settings")
+        openWindow(id: windowId)
         NSApplication.shared.activate(ignoringOtherApps: true)
         popover?.close()                // dismiss the popover so it doesn't linger
     }
