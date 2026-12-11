@@ -57,6 +57,48 @@ final class UsageHistoryTests: XCTestCase {
         XCTAssertFalse(isNewWindow(previous: s(0, 50, resetsAt: 5), current: s(1, 45, resetsAt: 5)))
     }
 
+    func test_resetTimeJitterIsNotNewWindow() {
+        // Seen in real data: the API's reset time jumped 32 min later for one poll
+        // while usage kept climbing. That must not restart the window.
+        XCTAssertFalse(isNewWindow(previous: s(0, 63, resetsAt: 50),
+                                   current: s(0.5, 64, resetsAt: 50.54)))
+        XCTAssertFalse(shouldRecord(previous: s(0, 64, resetsAt: 50),
+                                    current: s(0.5, 64, resetsAt: 50.54)))
+    }
+
+    func test_earlyResetIsNewWindow() {
+        // Reset moved a day ahead and percent dropped, before the old reset time.
+        XCTAssertTrue(isNewWindow(previous: s(0, 70, resetsAt: 50), current: s(1, 3, resetsAt: 74)))
+    }
+
+    // MARK: limitWindows
+
+    private func w(_ at: Double, _ pct: Int, resetsAt: Double) -> UsageSample {
+        s(at, pct, resetsAt: resetsAt, label: "Weekly (all)")
+    }
+
+    func test_windowsSplitAtResetAndReportPeakAndHit() {
+        let samples = [w(0, 40, resetsAt: 100), w(50, 99, resetsAt: 100), w(60, 100, resetsAt: 100),
+                       w(80, 100, resetsAt: 100),
+                       w(110, 5, resetsAt: 268), w(120, 30, resetsAt: 268)]
+        let ws = limitWindows(samples)
+        XCTAssertEqual(ws.count, 2)
+        XCTAssertEqual(ws.map(\.peak), [100, 30])
+        XCTAssertEqual(ws.map(\.maxedAt), [t(60), nil])
+        XCTAssertEqual(ws.map(\.end), [t(100), t(268)])
+        XCTAssertEqual(ws[1].start(length: 168 * 3600), t(100))
+        XCTAssertTrue(ws[1].inProgress(now: t(130)))
+        XCTAssertFalse(ws[0].inProgress(now: t(130)))
+    }
+
+    func test_windowEndIgnoresOneJitteredReading() {
+        let samples = [w(0, 60, resetsAt: 100), w(1, 61, resetsAt: 100.54), w(2, 62, resetsAt: 100)]
+        let ws = limitWindows(samples)
+        XCTAssertEqual(ws.count, 1)
+        XCTAssertEqual(ws[0].end, t(100))
+        XCTAssertNil(ws[0].maxedAt)
+    }
+
     // MARK: aggregateUsage
 
     func test_sumsIncreasesWithinOneDay() {

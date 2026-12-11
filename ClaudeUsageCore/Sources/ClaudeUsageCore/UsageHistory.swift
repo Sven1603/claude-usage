@@ -85,18 +85,62 @@ public func historyOwners(_ samples: [UsageSample]) -> [HistoryOwner] {
     return order.compactMap { byId[$0] }
 }
 
-/// A reset time that moves forward by more than this is a new window. Smaller
-/// shifts are jitter: `resetsAt` is rebuilt from a seconds-to-reset countdown.
+/// A reset time that moves forward by more than this, while the percent drops, is
+/// an early reset. `resetsAt` is rebuilt from a seconds-to-reset countdown and the
+/// API's own reset time wanders too (seen: +32 min for one poll), so a forward
+/// shift on its own is never trusted.
 let newWindowShift: TimeInterval = 30 * 60
 
 /// Whether `current` belongs to a different limit window than `previous`.
 public func isNewWindow(previous: UsageSample, current: UsageSample) -> Bool {
     if let prevReset = previous.resetsAt, current.at >= prevReset { return true }
+    // Before the reset time, only a drop in percent can be a reset (an early one).
+    guard current.percent < previous.percent else { return false }
     if let prevReset = previous.resetsAt, let curReset = current.resetsAt {
         return curReset.timeIntervalSince(prevReset) > newWindowShift
     }
-    // No reset info on one side: a drop in percent can only be a reset.
-    return current.percent < previous.percent
+    return true
+}
+
+/// One limit window, from reset to reset, as observed.
+public struct LimitWindow: Equatable, Identifiable, Sendable {
+    /// When the window resets(/reset); nil when no reading carried a reset time.
+    public let end: Date?
+    /// Highest percent seen. Percent is cumulative within a window, so this is exact
+    /// when there was a reading near the end; otherwise it is a lower bound.
+    public let peak: Int
+    /// First reading at 100% or more; nil when the limit was never hit.
+    public let maxedAt: Date?
+    public let firstReading: Date
+    public let lastReading: Date
+
+    public var id: Date { firstReading }
+    public var maxed: Bool { maxedAt != nil }
+    /// Start of the window, given its length (7 days for a weekly limit).
+    public func start(length: TimeInterval) -> Date? { end?.addingTimeInterval(-length) }
+    public func inProgress(now: Date) -> Bool { end.map { $0 > now } ?? false }
+}
+
+/// Split the samples of ONE series into its limit windows, oldest first.
+public func limitWindows(_ samples: [UsageSample]) -> [LimitWindow] {
+    var groups: [[UsageSample]] = []
+    var previous: UsageSample?
+    for sample in samples.sorted(by: { $0.at < $1.at }) {
+        if let previous, !isNewWindow(previous: previous, current: sample) {
+            groups[groups.count - 1].append(sample)
+        } else {
+            groups.append([sample])
+        }
+        previous = sample
+    }
+    return groups.map { g in
+        // The median reset time shrugs off the odd jittered reading.
+        let resets = g.compactMap(\.resetsAt).sorted()
+        return LimitWindow(end: resets.isEmpty ? nil : resets[resets.count / 2],
+                           peak: g.map(\.percent).max() ?? 0,
+                           maxedAt: g.first { $0.percent >= 100 }?.at,
+                           firstReading: g[0].at, lastReading: g[g.count - 1].at)
+    }
 }
 
 /// Store a reading only when the percent changed or a new window started.
