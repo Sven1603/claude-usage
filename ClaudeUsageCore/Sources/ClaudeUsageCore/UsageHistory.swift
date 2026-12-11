@@ -102,6 +102,18 @@ public func isNewWindow(previous: UsageSample, current: UsageSample) -> Bool {
     return true
 }
 
+/// A percent at a moment.
+public struct UsageReading: Equatable, Sendable {
+    public let at: Date
+    public let percent: Int
+    public init(at: Date, percent: Int) { self.at = at; self.percent = percent }
+}
+
+/// Nominal length of a limit's window: 5 hours for the session, else a week.
+public func windowLength(kind: String) -> TimeInterval {
+    kind == "session" ? 5 * 3600 : 7 * 24 * 3600
+}
+
 /// One limit window, from reset to reset, as observed.
 public struct LimitWindow: Equatable, Identifiable, Sendable {
     /// When the window resets(/reset); nil when no reading carried a reset time.
@@ -111,9 +123,11 @@ public struct LimitWindow: Equatable, Identifiable, Sendable {
     public let peak: Int
     /// First reading at 100% or more; nil when the limit was never hit.
     public let maxedAt: Date?
-    public let firstReading: Date
-    public let lastReading: Date
+    /// Every reading in this window, oldest first.
+    public let readings: [UsageReading]
 
+    public var firstReading: Date { readings[0].at }
+    public var lastReading: Date { readings[readings.count - 1].at }
     public var id: Date { firstReading }
     public var maxed: Bool { maxedAt != nil }
     /// Start of the window, given its length (7 days for a weekly limit).
@@ -136,69 +150,55 @@ public func limitWindows(_ samples: [UsageSample]) -> [LimitWindow] {
     return groups.map { g in
         // The median reset time shrugs off the odd jittered reading.
         let resets = g.compactMap(\.resetsAt).sorted()
-        return LimitWindow(end: resets.isEmpty ? nil : resets[resets.count / 2],
+        // Rounded to the minute: a countdown read at 07:59:59.6 means 08:00.
+        let end = resets.isEmpty ? nil
+            : Date(timeIntervalSince1970: (resets[resets.count / 2].timeIntervalSince1970 / 60).rounded() * 60)
+        return LimitWindow(end: end,
                            peak: g.map(\.percent).max() ?? 0,
                            maxedAt: g.first { $0.percent >= 100 }?.at,
-                           firstReading: g[0].at, lastReading: g[g.count - 1].at)
+                           readings: g.map { UsageReading(at: $0.at, percent: $0.percent) })
     }
+}
+
+/// The line to draw for consecutive windows: each window's readings, then a drop
+/// to 0 at its reset (or at the next window's first reading, if that came
+/// earlier: an early reset). The window still running is held flat until `now`.
+public func usageCurve(_ windows: [LimitWindow], now: Date) -> [UsageReading] {
+    usageCurveByWindow(windows, now: now).flatMap { $0 }
+}
+
+/// `usageCurve`, one segment per window (same order as `windows`), so each
+/// window can be drawn on its own.
+public func usageCurveByWindow(_ windows: [LimitWindow], now: Date) -> [[UsageReading]] {
+    var segments: [[UsageReading]] = []
+    for (i, w) in windows.enumerated() {
+        var points = w.readings
+        let last = w.readings[w.readings.count - 1]
+        let next = i + 1 < windows.count ? windows[i + 1].firstReading : nil
+        let resetAt = [w.end, next].compactMap { $0 }.min()
+        if let resetAt, resetAt <= now, resetAt >= last.at {
+            points.append(UsageReading(at: resetAt, percent: last.percent))
+            points.append(UsageReading(at: resetAt, percent: 0))
+            if next == nil { points.append(UsageReading(at: now, percent: 0)) }
+        } else if next == nil, now > last.at {
+            points.append(UsageReading(at: now, percent: last.percent))
+        }
+        segments.append(points)
+    }
+    return segments
+}
+
+/// Average peak of the windows that have ended; nil when none has.
+public func averagePeak(_ windows: [LimitWindow], now: Date) -> Int? {
+    let done = windows.filter { !$0.inProgress(now: now) }
+    guard !done.isEmpty else { return nil }
+    return Int((Double(done.reduce(0) { $0 + $1.peak }) / Double(done.count)).rounded())
 }
 
 /// Store a reading only when the percent changed or a new window started.
 public func shouldRecord(previous: UsageSample?, current: UsageSample) -> Bool {
     guard let previous else { return true }
     return current.percent != previous.percent || isNewWindow(previous: previous, current: current)
-}
-
-public enum UsagePeriod: String, CaseIterable, Sendable {
-    case day, week
-}
-
-/// Usage in one day or week.
-public struct UsageBucket: Equatable, Sendable {
-    public let start: Date
-    /// Percentage points of the limit consumed in this period, summed across
-    /// resets: 150 means one and a half full windows.
-    public let used: Int
-    /// Highest percent reached in this period; nil when there were no readings.
-    public let peak: Int?
-}
-
-/// Turn the samples of ONE series into contiguous day/week buckets covering
-/// `from`...`to`. A rise counts as usage; after a reset the new window's percent
-/// counts from zero; a drop inside a window counts as nothing. The first sample
-/// ever is only a baseline: what came before it is unknown.
-public func aggregateUsage(_ samples: [UsageSample], period: UsagePeriod, calendar: Calendar,
-                           from: Date, to: Date) -> [UsageBucket] {
-    let component: Calendar.Component = period == .day ? .day : .weekOfYear
-    guard let first = calendar.dateInterval(of: component, for: from)?.start, from <= to else { return [] }
-
-    var starts: [Date] = []
-    var cursor = first
-    while cursor <= to {
-        starts.append(cursor)
-        guard let next = calendar.date(byAdding: component, value: 1, to: cursor) else { break }
-        cursor = next
-    }
-    var used = Array(repeating: 0, count: starts.count)
-    var peak = [Int?](repeating: nil, count: starts.count)
-
-    var previous: UsageSample?
-    for sample in samples.sorted(by: { $0.at < $1.at }) {
-        defer { previous = sample }
-        guard sample.at >= first, sample.at <= to,
-              let start = calendar.dateInterval(of: component, for: sample.at)?.start,
-              let i = starts.firstIndex(of: start) else { continue }
-        let delta: Int
-        if let previous {
-            delta = isNewWindow(previous: previous, current: sample)
-                ? sample.percent : max(0, sample.percent - previous.percent)
-        } else {
-            delta = 0
-        }
-        used[i] += delta
-        peak[i] = max(peak[i] ?? 0, sample.percent)
-    }
-    return starts.indices.map { UsageBucket(start: starts[$0], used: used[$0], peak: peak[$0]) }
 }
 
 /// Last sample of every series, so recording can resume after a relaunch.

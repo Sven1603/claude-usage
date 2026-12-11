@@ -99,54 +99,41 @@ final class UsageHistoryTests: XCTestCase {
         XCTAssertNil(ws[0].maxedAt)
     }
 
-    // MARK: aggregateUsage
-
-    func test_sumsIncreasesWithinOneDay() {
-        let samples = [s(1, 10, resetsAt: 5), s(2, 30, resetsAt: 5), s(3, 45, resetsAt: 5)]
-        let b = aggregateUsage(samples, period: .day, calendar: cal, from: t(0), to: t(23))
-        XCTAssertEqual(b.map(\.used), [35])          // first sample is the baseline
-        XCTAssertEqual(b.map(\.peak), [45])
-        XCTAssertEqual(b.first?.start, day0)
+    func test_windowEndRoundsToTheMinute() {
+        let ws = limitWindows([w(0, 10, resetsAt: 100 - 0.4 / 3600)])   // 0.4 s early
+        XCTAssertEqual(ws[0].end, t(100))
     }
 
-    func test_countsAcrossResetsWithoutGoingNegative() {
-        // Window 1 reaches 80%, resets, window 2 reaches 40%.
-        let samples = [s(1, 0, resetsAt: 5), s(4, 80, resetsAt: 5),
-                       s(6, 10, resetsAt: 11), s(8, 40, resetsAt: 11)]
-        let b = aggregateUsage(samples, period: .day, calendar: cal, from: t(0), to: t(23))
-        XCTAssertEqual(b.map(\.used), [120])         // 80 + 10 + 30
-        XCTAssertEqual(b.map(\.peak), [80])
+    // MARK: usageCurve
+
+    func test_curveDropsToZeroAtResetAndHoldsCurrentUntilNow() {
+        let ws = limitWindows([w(0, 40, resetsAt: 100), w(50, 90, resetsAt: 100),
+                               w(110, 5, resetsAt: 268), w(120, 30, resetsAt: 268)])
+        let c = usageCurve(ws, now: t(130))
+        XCTAssertEqual(c.map(\.at), [t(0), t(50), t(100), t(100), t(110), t(120), t(130)])
+        XCTAssertEqual(c.map(\.percent), [40, 90, 90, 0, 5, 30, 30])
     }
 
-    func test_splitsAcrossDaysAndFillsEmptyDays() {
-        let samples = [s(20, 0, resetsAt: 25), s(22, 30, resetsAt: 25),   // day 1: +30
-                       s(26, 20, resetsAt: 30),                           // day 2: new window +20
-                       s(72, 5, resetsAt: 77)]                            // day 4: new window +5
-        let b = aggregateUsage(samples, period: .day, calendar: cal, from: t(0), to: t(80))
-        XCTAssertEqual(b.map(\.used), [30, 20, 0, 5])
-        XCTAssertEqual(b.map(\.peak), [30, 20, nil, 5])
-        XCTAssertEqual(b.map(\.start), [t(0), t(24), t(48), t(72)])
+    func test_curveEarlyResetDropsAtNextReading() {
+        // Window said it resets at 100, but a fresh window already shows at 80.
+        let ws = limitWindows([w(0, 70, resetsAt: 100), w(80, 2, resetsAt: 248)])
+        let c = usageCurve(ws, now: t(90))
+        XCTAssertEqual(c.map(\.percent), [70, 70, 0, 2, 2])
+        XCTAssertEqual(c[1].at, t(80))
     }
 
-    func test_weeksStartOnMonday() {
-        // day0 is Thursday Jan 1; its ISO week starts Monday Dec 29 2025.
-        let samples = [s(1, 0, resetsAt: 5), s(2, 10, resetsAt: 5),
-                       s(5 * 24, 20, resetsAt: 125)]                      // Tue Jan 6: next week
-        let b = aggregateUsage(samples, period: .week, calendar: cal, from: t(0), to: t(5 * 24))
-        XCTAssertEqual(b.map(\.used), [10, 20])
-        XCTAssertEqual(b.first?.start, t(-3 * 24))
+    func test_curveAfterUnseenResetGoesToZero() {
+        // App wasn't running when the window reset; nothing recorded since.
+        let c = usageCurve(limitWindows([w(0, 50, resetsAt: 100)]), now: t(120))
+        XCTAssertEqual(c.map(\.percent), [50, 50, 0, 0])
+        XCTAssertEqual(c.last?.at, t(120))
     }
 
-    func test_ignoresSamplesOutsideRangeButUsesThemAsBaseline() {
-        let samples = [s(-2, 40, resetsAt: 2), s(1, 50, resetsAt: 2)]
-        let b = aggregateUsage(samples, period: .day, calendar: cal, from: t(0), to: t(23))
-        XCTAssertEqual(b.map(\.used), [10])
-    }
-
-    func test_unsortedInputIsSorted() {
-        let samples = [s(3, 45, resetsAt: 5), s(1, 10, resetsAt: 5)]
-        let b = aggregateUsage(samples, period: .day, calendar: cal, from: t(0), to: t(23))
-        XCTAssertEqual(b.map(\.used), [35])
+    func test_averagePeakCountsOnlyEndedWindows() {
+        let ws = limitWindows([w(0, 60, resetsAt: 100), w(110, 100, resetsAt: 268),
+                               w(270, 10, resetsAt: 436)])
+        XCTAssertEqual(averagePeak(ws, now: t(300)), 80)
+        XCTAssertNil(averagePeak(Array(ws.suffix(1)), now: t(300)))
     }
 
     // MARK: store
