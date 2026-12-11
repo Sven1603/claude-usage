@@ -2,42 +2,41 @@ import SwiftUI
 import Charts
 import ClaudeUsageCore
 
-/// Bar chart of how much of a limit was used per day or week, per account.
-/// For a weekly limit, "Week" means the account's own rolling window (reset to
-/// reset), showing how far it got and whether it hit the limit.
-/// Accounts are identified by their claude.ai org, so history survives signing
-/// out and back in; signed-out accounts stay listed.
+/// How a limit's percent built up over time, per account: it climbs through each
+/// window and drops to 0 at that account's own reset, so every window shows how
+/// much of its limit was used. Accounts are identified by their claude.ai org, so
+/// history survives signing out and back in; signed-out accounts stay listed.
 struct HistoryView: View {
     @ObservedObject var history: UsageHistory
     @ObservedObject var model: UsageModel
 
     @State private var ownerId: String?
     @State private var limitLabel: String?
-    @State private var period: UsagePeriod = .day
+    @State private var span: Span = .month
     @State private var showTable = false
     @State private var hovered: Date?
-    @State private var hoveredWindow: Date?
 
-    private let calendar = Calendar.current
+    enum Span: Int, CaseIterable {
+        case day = 1, week = 7, month = 28, quarter = 84
+        var title: String {
+            switch self {
+            case .day: "1D"
+            case .week: "1W"
+            case .month: "4W"
+            case .quarter: "12W"
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             controls
-            if showWindows {
-                if windows.isEmpty {
-                    emptyState
-                } else {
-                    windowSummary
-                    if showTable { windowTable } else { windowChart }
-                    Text("Each bar is one weekly window for this account, from reset to reset. Orange means the limit was hit.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            } else if buckets.allSatisfy({ $0.peak == nil }) {
+            if windows.isEmpty {
                 emptyState
             } else {
                 summary
                 if showTable { table } else { chart }
-                Text("100% is one full limit window. Usage across resets adds up, so a heavy day can pass 100%.")
+                Text("The line is the limit's percent: it builds up through each window and drops at the reset (dashed). Orange windows hit the limit.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -83,52 +82,28 @@ struct HistoryView: View {
 
     private var selectedLabel: String? { limitLabel.flatMap { labels.contains($0) ? $0 : nil } ?? labels.first }
 
-    private var range: (from: Date, to: Date) {
-        let now = Date()
-        let back = period == .day
-            ? calendar.date(byAdding: .day, value: -29, to: now)!
-            : calendar.date(byAdding: .weekOfYear, value: -11, to: now)!
-        return (back, now)
-    }
-
     private var series: [UsageSample] {
         guard let owner = selectedOwner, let label = selectedLabel else { return [] }
         let key = UsageSeriesKey(owner: owner, label: label)
         return history.samples.filter { $0.seriesKey == key }
     }
 
-    private var buckets: [UsageBucket] {
-        aggregateUsage(series, period: period, calendar: calendar, from: range.from, to: range.to)
-    }
+    private var length: TimeInterval { windowLength(kind: series.first?.kind ?? "weekly") }
 
-    // MARK: Weekly windows
+    private var from: Date { Date().addingTimeInterval(-Double(span.rawValue) * 24 * 3600) }
 
-    private static let weekLength: TimeInterval = 7 * 24 * 3600
-
-    /// A weekly limit's week view shows its own windows, not calendar weeks.
-    private var showWindows: Bool {
-        period == .week && series.first.map { $0.kind.hasPrefix("weekly") } == true
-    }
-
-    /// Windows of the last 12 weeks that have a known reset time, oldest first.
+    /// Windows that overlap the chosen span, oldest first.
     private var windows: [LimitWindow] {
-        limitWindows(series).filter { ($0.end ?? .distantPast) > range.from }
+        let from = from
+        return limitWindows(series).filter { ($0.end ?? $0.lastReading) > from }
     }
 
-    private func span(_ w: LimitWindow) -> (start: Date, end: Date)? {
-        guard let end = w.end, let start = w.start(length: Self.weekLength) else { return nil }
-        return (start, end)
-    }
+    /// When a window starts: a full length before its reset, or its first reading.
+    private func start(_ w: LimitWindow) -> Date { w.start(length: length) ?? w.firstReading }
+    private func end(_ w: LimitWindow) -> Date { w.end ?? w.lastReading }
 
     private func window(at date: Date) -> LimitWindow? {
-        windows.first { span($0).map { $0.start <= date && date < $0.end } ?? false }
-    }
-
-    private var unit: Calendar.Component { period == .day ? .day : .weekOfYear }
-
-    private func bucket(at date: Date) -> UsageBucket? {
-        guard let start = calendar.dateInterval(of: unit, for: date)?.start else { return nil }
-        return buckets.first { $0.start == start }
+        windows.last { start($0) <= date && date < end($0) }
     }
 
     private func fixSelection() {
@@ -158,58 +133,115 @@ struct HistoryView: View {
             .disabled(labels.isEmpty)
             .help("Limit")
             Spacer(minLength: 8)
-            Picker("Period", selection: $period) {
-                Text("Day").tag(UsagePeriod.day)
-                Text("Week").tag(UsagePeriod.week)
+            Picker("Range", selection: $span) {
+                ForEach(Span.allCases, id: \.self) { Text($0.title).tag($0) }
             }
             .labelsHidden().pickerStyle(.segmented).fixedSize()
+            .help("Time range")
             Picker("View", selection: $showTable) {
-                Image(systemName: "chart.bar").help("Chart").tag(false)
+                Image(systemName: "chart.xyaxis.line").help("Chart").tag(false)
                 Image(systemName: "tablecells").help("Table").tag(true)
             }
             .labelsHidden().pickerStyle(.segmented).fixedSize()
         }
     }
 
-    private var windowSummary: some View {
+    private var summary: some View {
         let now = Date()
-        let done = windows.filter { !$0.inProgress(now: now) }
+        let ended = windows.filter { !$0.inProgress(now: now) }
         let current = windows.last.flatMap { $0.inProgress(now: now) ? $0 : nil }
-        let avg = done.isEmpty ? nil : done.reduce(0) { $0 + $1.peak } / done.count
         return HStack(spacing: 24) {
-            stat("Weeks at the limit", done.isEmpty ? "–" : "\(done.filter(\.maxed).count) of \(done.count)")
-            stat("Average peak", avg.map { "\($0)%" } ?? "–")
-            if let current, let end = current.end {
-                stat("This week, resets " + end.formatted(.dateTime.weekday(.abbreviated).hour().minute()),
+            stat("Average used per window", averagePeak(windows, now: now).map { "\($0)%" } ?? "–",
+                 help: ended.isEmpty ? "Shown once a window has reset" : "Peak of each ended window, averaged")
+            stat("Windows at the limit", ended.isEmpty ? "–" : "\(ended.filter(\.maxed).count) of \(ended.count)")
+            if let current, let reset = current.end {
+                stat("This window, resets " + reset.formatted(.dateTime.weekday(.abbreviated).hour().minute()),
                      current.maxed ? "Limit hit" : "\(current.peak)%")
             }
         }
     }
 
-    private func windowColor(_ w: LimitWindow) -> Color { w.maxed ? .orange : .accentColor }
+    private func stat(_ title: String, _ value: String, help: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.title3.monospacedDigit().weight(.semibold))
+        }
+        .help(help ?? "")
+    }
 
-    private var windowChart: some View {
-        let now = Date()
-        return Chart {
-            ForEach(windows.compactMap { w in span(w).map { (w, $0) } }, id: \.1.end) { w, s in
-                BarMark(xStart: .value("From", s.start.addingTimeInterval(6 * 3600)),
-                        xEnd: .value("To", s.end.addingTimeInterval(-6 * 3600)),
-                        y: .value("Peak", min(w.peak, 100)))
-                    .foregroundStyle(windowColor(w)
-                        .opacity((w.inProgress(now: now) ? 0.55 : 1)
-                                 * (hoveredWindow == nil || hoveredWindow == s.end ? 1 : 0.45)))
-                    .cornerRadius(4)
-                    .annotation(position: .top) {
-                        Text(w.maxed ? "Hit" : "\(w.peak)%").font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
+    private func color(_ w: LimitWindow) -> Color { w.maxed ? .orange : .accentColor }
+
+    /// One point of the drawn line, tagged with its window.
+    private struct CurvePoint: Identifiable {
+        let id: Int
+        let window: Date
+        let maxed: Bool
+        let at: Date
+        let percent: Int
+    }
+
+    private var curvePoints: [CurvePoint] {
+        let ws = windows
+        var out: [CurvePoint] = []
+        for (w, curve) in zip(ws, usageCurveByWindow(ws, now: Date())) {
+            for p in curve {
+                out.append(CurvePoint(id: out.count, window: w.id, maxed: w.maxed, at: p.at, percent: p.percent))
             }
+        }
+        return out
+    }
+
+    @ChartContentBuilder
+    private func curveMarks(_ points: [CurvePoint]) -> some ChartContent {
+        ForEach(points) { p in
+            AreaMark(x: .value("Time", p.at), yStart: .value("Base", 0), yEnd: .value("Used", p.percent),
+                     series: .value("Window", p.window))
+                .foregroundStyle((p.maxed ? Color.orange : Color.accentColor).opacity(0.18))
+            LineMark(x: .value("Time", p.at), y: .value("Used", p.percent),
+                     series: .value("Window", p.window))
+                .foregroundStyle(p.maxed ? Color.orange : Color.accentColor)
+                .lineStyle(StrokeStyle(lineWidth: 2))
+        }
+    }
+
+    @ChartContentBuilder
+    private func windowMarks(_ ws: [LimitWindow], upper: Date) -> some ChartContent {
+        // Every reset: each window's end and (for the oldest shown) its start.
+        ForEach(Array(Set(ws.compactMap { $0.end } + ws.compactMap { $0.start(length: length) }))
+            .filter { $0 <= upper }, id: \.self) { reset in
+            RuleMark(x: .value("Reset", reset))
+                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                .foregroundStyle(Color.secondary.opacity(0.6))
+        }
+        ForEach(ws) { w in
+            let top = w.readings.max { $0.percent < $1.percent } ?? w.readings[0]
+            PointMark(x: .value("Time", top.at), y: .value("Used", top.percent))
+                .foregroundStyle(color(w))
+                .symbolSize(24)
+                .annotation(position: .top, spacing: 2) {
+                    Text(w.maxed ? "Hit" : "\(w.peak)%")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(color(w))
+                }
+        }
+    }
+
+    private var chart: some View {
+        let ws = windows
+        let upper = max(Date(), ws.last?.end ?? Date())
+        return Chart {
+            curveMarks(curvePoints)
+            windowMarks(ws, upper: upper)
             RuleMark(y: .value("Limit", 100))
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
                 .foregroundStyle(.secondary)
+            if let h = hovered {
+                RuleMark(x: .value("Hover", h)).foregroundStyle(Color.secondary.opacity(0.4))
+            }
         }
-        .chartYScale(domain: 0...110)
-        .chartXScale(domain: range.from...max(range.to, windows.last?.end ?? range.to))
+        .chartXScale(domain: from...upper)
+        .chartYScale(domain: 0...112)
+        .chartPlotStyle { $0.clipped() }
         .chartYAxis {
             AxisMarks(values: [0, 25, 50, 75, 100]) { v in
                 AxisGridLine().foregroundStyle(.quaternary)
@@ -217,8 +249,11 @@ struct HistoryView: View {
             }
         }
         .chartXAxis {
-            AxisMarks(values: .stride(by: .weekOfYear, count: 2)) { _ in
-                AxisValueLabel(format: .dateTime.day().month(.abbreviated))
+            AxisMarks(values: .automatic(desiredCount: 6)) { _ in
+                AxisGridLine().foregroundStyle(.quaternary)
+                AxisValueLabel(format: span == .day
+                               ? .dateTime.hour().minute()
+                               : .dateTime.weekday(.abbreviated).day().month(.abbreviated))
             }
         }
         .chartOverlay { proxy in
@@ -227,46 +262,56 @@ struct HistoryView: View {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let p):
-                            let x = p.x - geo[proxy.plotAreaFrame].origin.x
-                            hoveredWindow = proxy.value(atX: x, as: Date.self).flatMap { window(at: $0)?.end }
+                            hovered = proxy.value(atX: p.x - geo[proxy.plotAreaFrame].origin.x, as: Date.self)
                         case .ended:
-                            hoveredWindow = nil
+                            hovered = nil
                         }
                     }
-                if let end = hoveredWindow, let w = window(at: end.addingTimeInterval(-1)),
-                   let x = proxy.position(forX: end.addingTimeInterval(-Self.weekLength / 2)) {
-                    windowTooltip(w)
-                        .position(x: min(max(geo[proxy.plotAreaFrame].origin.x + x, 110),
-                                         geo.size.width - 110),
-                                  y: 30)
+                if let h = hovered, let w = window(at: h), let x = proxy.position(forX: h) {
+                    tooltip(w, at: h)
+                        .position(x: min(max(geo[proxy.plotAreaFrame].origin.x + x, 110), geo.size.width - 110),
+                                  y: 34)
                 }
             }
         }
         .frame(minHeight: 240)
     }
 
-    private func windowTitle(_ w: LimitWindow) -> String {
-        guard let s = span(w) else { return "Unknown window" }
-        let f = Date.FormatStyle.dateTime.weekday(.abbreviated).day().month(.abbreviated)
-        return s.start.formatted(f) + " – " + s.end.formatted(f)
+    /// The percent at a moment: the last reading at or before it.
+    private func percent(at date: Date, in w: LimitWindow) -> Int? {
+        w.readings.last { $0.at <= date }?.percent
+    }
+
+    private func title(_ w: LimitWindow) -> String {
+        let f: Date.FormatStyle = length < 24 * 3600
+            ? .dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute()
+            : .dateTime.weekday(.abbreviated).day().month(.abbreviated)
+        let to = w.end.map { length < 24 * 3600 ? $0.formatted(.dateTime.hour().minute()) : $0.formatted(f) } ?? "?"
+        return start(w).formatted(f) + " – " + to
     }
 
     private func outcome(_ w: LimitWindow) -> String {
         if let hit = w.maxedAt {
             var text = "Hit " + hit.formatted(.dateTime.weekday(.abbreviated).hour().minute())
             if let end = w.end, end > hit {
-                let left = Duration.seconds(end.timeIntervalSince(hit))
-                text += ", " + left.formatted(.units(allowed: [.days, .hours], width: .narrow)) + " early"
+                text += ", " + Duration.seconds(end.timeIntervalSince(hit))
+                    .formatted(.units(allowed: [.days, .hours, .minutes], width: .narrow, maximumUnitCount: 2))
+                    + " early"
             }
             return text
         }
         return w.inProgress(now: Date()) ? "Not yet" : "No"
     }
 
-    private func windowTooltip(_ w: LimitWindow) -> some View {
+    private func tooltip(_ w: LimitWindow, at date: Date) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(windowTitle(w)).font(.caption.weight(.semibold))
-            Text("Peak \(w.peak)%" + (w.inProgress(now: Date()) ? " so far" : "")).font(.caption.monospacedDigit())
+            Text(title(w)).font(.caption.weight(.semibold))
+            if let p = percent(at: date, in: w) {
+                Text(date.formatted(.dateTime.weekday(.abbreviated).hour().minute()) + ": \(p)%")
+                    .font(.caption.monospacedDigit())
+            }
+            Text("Peak \(w.peak)%" + (w.inProgress(now: Date()) ? " so far" : ""))
+                .font(.caption.monospacedDigit())
             Text("Limit hit: " + outcome(w)).font(.caption).foregroundStyle(.secondary)
         }
         .padding(8)
@@ -274,122 +319,22 @@ struct HistoryView: View {
         .allowsHitTesting(false)
     }
 
-    private var windowTable: some View {
-        Table(windows.reversed(), selection: .constant(Set<Date>())) {
-            TableColumn("Week") { w in Text(windowTitle(w)) }
-            TableColumn("Peak") { w in Text("\(w.peak)%").monospacedDigit() }
-            TableColumn("Limit hit") { w in Text(outcome(w)).foregroundStyle(w.maxed ? Color.orange : .primary) }
-        }
-        .frame(minHeight: 240)
-    }
-
-    private var summary: some View {
-        let withData = buckets.filter { $0.peak != nil }
-        let total = buckets.reduce(0) { $0 + $1.used }
-        let avg = withData.isEmpty ? 0 : total / withData.count
-        let noun = period == .day ? "day" : "week"
-        return HStack(spacing: 24) {
-            stat("Total, last \(buckets.count) \(noun)s", "\(total)%")
-            stat("Average per active \(noun)", "\(avg)%")
-            stat("Highest \(noun)", "\(buckets.map(\.used).max() ?? 0)%")
-        }
-    }
-
-    private func stat(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.title3.monospacedDigit().weight(.semibold))
-        }
-    }
-
-    private var chart: some View {
-        Chart {
-            ForEach(buckets, id: \.start) { b in
-                BarMark(x: .value(period == .day ? "Day" : "Week", b.start, unit: unit),
-                        y: .value("Used", b.used),
-                        width: .ratio(0.7))
-                    .foregroundStyle(Color.accentColor.opacity(hovered == nil || hovered == b.start ? 1 : 0.45))
-                    .cornerRadius(4)
-            }
-            RuleMark(y: .value("One full limit", 100))
-                .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                .foregroundStyle(.secondary)
-                .annotation(position: .top, alignment: .leading) {
-                    Text("1 full limit").font(.caption2).foregroundStyle(.secondary)
-                }
-        }
-        .chartYAxis {
-            AxisMarks { v in
-                AxisGridLine().foregroundStyle(.quaternary)
-                AxisValueLabel { if let n = v.as(Int.self) { Text("\(n)%") } }
-            }
-        }
-        .chartXAxis {
-            AxisMarks(values: .stride(by: unit, count: period == .day ? 7 : 2)) { _ in
-                AxisValueLabel(format: .dateTime.day().month(.abbreviated))
-            }
-        }
-        .chartOverlay { proxy in
-            GeometryReader { geo in
-                Rectangle().fill(.clear).contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        switch phase {
-                        case .active(let p):
-                            let x = p.x - geo[proxy.plotAreaFrame].origin.x
-                            hovered = proxy.value(atX: x, as: Date.self).flatMap { bucket(at: $0)?.start }
-                        case .ended:
-                            hovered = nil
-                        }
-                    }
-                if let start = hovered, let b = bucket(at: start),
-                   let x = proxy.position(forX: start) {
-                    tooltip(b)
-                        .position(x: min(max(geo[proxy.plotAreaFrame].origin.x + x + 20, 90),
-                                         geo.size.width - 90),
-                                  y: 30)
-                }
-            }
-        }
-        .frame(minHeight: 240)
-    }
-
-    private func tooltip(_ b: UsageBucket) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title(for: b.start)).font(.caption.weight(.semibold))
-            Text("\(b.used)% used" + (b.used >= 100 ? String(format: " (%.1f limits)", Double(b.used) / 100) : ""))
-                .font(.caption.monospacedDigit())
-            Text(b.peak.map { "Peak \($0)%" } ?? "No readings").font(.caption).foregroundStyle(.secondary)
-        }
-        .padding(8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-        .allowsHitTesting(false)
-    }
-
-    private func title(for start: Date) -> String {
-        if period == .day { return start.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)) }
-        return "Week of " + start.formatted(.dateTime.day().month(.abbreviated))
-    }
-
     private var table: some View {
-        Table(buckets.reversed(), selection: .constant(Set<Date>())) {
-            TableColumn(period == .day ? "Day" : "Week") { b in Text(title(for: b.start)) }
-            TableColumn("Used") { b in Text("\(b.used)%").monospacedDigit() }
-            TableColumn("Peak") { b in Text(b.peak.map { "\($0)%" } ?? "–").monospacedDigit() }
+        Table(windows.reversed(), selection: .constant(Set<Date>())) {
+            TableColumn("Window") { w in Text(title(w)) }
+            TableColumn("Used") { w in Text("\(w.peak)%").monospacedDigit() }
+            TableColumn("Limit hit") { w in Text(outcome(w)).foregroundStyle(w.maxed ? Color.orange : .primary) }
         }
         .frame(minHeight: 240)
     }
 
     private var emptyState: some View {
         VStack(spacing: 8) {
-            Image(systemName: "chart.bar").font(.largeTitle).foregroundStyle(.secondary)
+            Image(systemName: "chart.xyaxis.line").font(.largeTitle).foregroundStyle(.secondary)
             Text("No history yet").font(.headline)
             Text("Usage is recorded from now on while Claude Usage is running. Check back after a day of use.")
                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-}
-
-extension UsageBucket: Identifiable {
-    public var id: Date { start }
 }
